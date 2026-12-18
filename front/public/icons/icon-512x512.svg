@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="df-tile-512" x1="56" y1="56" x2="456" y2="456" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#22C7E6"/>
+      <stop offset="1" stop-color="#2D8BF0"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="116" fill="#0D1117"/>
+  <rect x="56" y="56" width="400" height="400" rx="96" fill="url(#df-tile-512)"/>
+  <path d="M140 380 C220 348 252 284 282 224" stroke="#FFFFFF" stroke-width="38" stroke-linecap="round" fill="none" opacity="0.95"/>
+  <path d="M188 410 C246 384 274 342 300 298" stroke="#FFFFFF" stroke-width="30" stroke-linecap="round" fill="none" opacity="0.5"/>
+  <circle cx="336" cy="176" r="64" fill="#FFFFFF"/>
+  <circle cx="336" cy="176" r="27" fill="#2D8BF0"/>
+</svg>

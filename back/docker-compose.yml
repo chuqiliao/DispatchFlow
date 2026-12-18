@@ -1,0 +1,109 @@
+services:
+  mysql:
+    image: mysql:8.4
+    container_name: fsd-mysql
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+      MYSQL_DATABASE: fsd_core
+      TZ: Asia/Shanghai
+    ports:
+      - "${MYSQL_HOST_PORT:-3307}:3306"
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_general_ci
+    volumes:
+      - mysql-data:/var/lib/mysql
+      - ./sql/init:/docker-entrypoint-initdb.d:ro
+      - ./sql/migrations:/migrations:ro
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-proot"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+      start_period: 60s
+
+  redis:
+    image: redis:7.4
+    container_name: fsd-redis
+    ports:
+      - "${REDIS_HOST_PORT:-6380}:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  rabbitmq:
+    image: rabbitmq:3.13-management
+    container_name: fsd-rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: guest
+      RABBITMQ_DEFAULT_PASS: guest
+      TZ: Asia/Shanghai
+    ports:
+      - "${RABBITMQ_HOST_PORT:-5673}:5672"
+      - "${RABBITMQ_MANAGEMENT_HOST_PORT:-15673}:15672"
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  fsd-core-server:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: fsd-core-server
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    environment:
+      TZ: Asia/Shanghai
+      SERVER_PORT: 8080
+      DB_HOST: mysql
+      DB_PORT: 3306
+      DB_NAME: fsd_core
+      DB_USERNAME: root
+      DB_PASSWORD: root
+      DB_TIMEZONE: Asia/Shanghai
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_DATABASE: 0
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_PORT: 5672
+      RABBITMQ_USERNAME: guest
+      RABBITMQ_PASSWORD: guest
+      FSD_DISPATCH_OUTBOX_RETRY_ENABLED: "true"
+      FSD_DISPATCH_OUTBOX_RETRY_DELAY_MS: 30000
+      FSD_ADMIN_AUTH_ENABLED: "false"
+      MOBILE_ORDER_REQUIRE_KEY: "false"
+      # 匿名直连的第二把开关以前没透传，只有 prod/k8s 有 ⇒ 本地按 §5 口径起栈只能改文件。
+      # 现在默认仍是 false（与现状一致），要匿名跑压测就 FSD_MOBILE_ORDER_UNSAFE_NO_AUTH=true docker compose up -d。
+      FSD_MOBILE_ORDER_UNSAFE_NO_AUTH: ${FSD_MOBILE_ORDER_UNSAFE_NO_AUTH:-false}
+      # 同上：仿真节拍。prod 与 k8s 都是 500ms，本地以前吃代码默认 1000ms，两端口径对不上。
+      FSD_PARK_SIMULATION_TICK_INTERVAL_MS: ${FSD_PARK_SIMULATION_TICK_INTERVAL_MS:-1000}
+      # 高德路径 API：prod 一直有透传，本地漏了导致 AmapRoadRouteService.isAvailable() 恒为 false，
+      # 本地永远测不到 amap 分支。值仍只在 .env 里，这里只透传。
+      FSD_AMAP_WEB_SERVICE_KEY: ${FSD_AMAP_WEB_SERVICE_KEY:-}
+      # key 一旦透传进来，fsd.amap.driving.enabled 的代码默认 true 就会让仿真去打高德路径 API：
+      # 实测本机配额立刻 CUQPS_HAS_EXCEEDED_THE_LIMIT + 连接超时，p95 里混的是第三方而不是系统
+      # （deploy/k8s/20-app.yaml 早就显式关成 false，这里保持同样的口径）。
+      FSD_AMAP_DRIVING_ENABLED: ${FSD_AMAP_DRIVING_ENABLED:-true}
+      SPRINGDOC_API_DOCS_ENABLED: "true"
+      SPRINGDOC_SWAGGER_UI_ENABLED: "true"
+    ports:
+      - "${APP_HOST_PORT:-8080}:8080"
+    restart: unless-stopped
+
+volumes:
+  mysql-data:
+  redis-data:
+  rabbitmq-data:

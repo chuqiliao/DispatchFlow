@@ -1,0 +1,238 @@
+# DispatchFlow 生产部署
+# 使用方式：
+#   1. 把改动文件同步到 /opt/dispatchflow（sftp，本目录不是 git 仓库）
+#   2. 在服务器 .env 填实际值（.env 由 .env.production 派生，但只做「键的并集」，绝不覆盖）
+#   3. 申请 SSL 证书到 /etc/letsencrypt/live/aplicity.online/
+#   4. docker compose -f docker-compose.prod.yml up -d
+#
+# 变量命名约定：新键用 RABBITMQ_USERNAME / RABBITMQ_PASSWORD，
+# 用 ${NEW:-${OLD}} 回退兼容存量服务器 .env 里的 RABBITMQ_USER / RABBITMQ_PASS。
+#
+# 域名（宿主机 Nginx 按域名分发，实际生效值）：
+#   www.aplicity.online / app.aplicity.online -> 127.0.0.1:8081 (fsd-frontend)
+#   code.aplicity.online                      -> 已下线（2026-09-22 按指令移除 codefolio 与其数据卷，返回 410）
+#   （不存在 admin.aplicity.online；早期文档写 admin 的一律按 app 理解）
+# Cloudflare 配置：
+#   SSL/TLS 模式设为 Full (strict)
+
+services:
+  # ==================== 基础设施 ====================
+
+  mysql:
+    image: mysql:8.4
+    container_name: fsd-mysql
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      MYSQL_DATABASE: fsd_core
+      TZ: Asia/Shanghai
+    ports:
+      - "127.0.0.1:3307:3306"
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_general_ci
+    volumes:
+      - mysql-data:/var/lib/mysql
+      - ./back/sql/init:/docker-entrypoint-initdb.d:ro
+      - ./back/sql/migrations:/migrations:ro
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-p${MYSQL_ROOT_PASSWORD}"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+      start_period: 60s
+    networks:
+      - fsd-network
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+          cpus: "1.0"
+        reservations:
+          memory: 512M
+
+  redis:
+    image: redis:7.4
+    container_name: fsd-redis
+    ports:
+      - "127.0.0.1:6380:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - fsd-network
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: "0.5"
+        reservations:
+          memory: 128M
+
+  rabbitmq:
+    image: rabbitmq:3.13-management
+    container_name: fsd-rabbitmq
+    environment:
+      # 兼容两种命名：新键 RABBITMQ_USERNAME/PASSWORD 优先，回退存量 .env 的 RABBITMQ_USER/PASS
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USERNAME:-${RABBITMQ_USER}}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-${RABBITMQ_PASS}}
+      TZ: Asia/Shanghai
+    ports:
+      - "127.0.0.1:15673:15672"
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 15s
+      timeout: 15s
+      retries: 10
+      start_period: 60s
+    networks:
+      - fsd-network
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: "0.5"
+        reservations:
+          memory: 256M
+
+  # ==================== 后端 ====================
+
+  backend:
+    build:
+      context: ./back
+      dockerfile: Dockerfile
+    container_name: fsd-backend
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    environment:
+      TZ: Asia/Shanghai
+      SERVER_PORT: 8080
+      DB_HOST: mysql
+      DB_PORT: 3306
+      DB_NAME: fsd_core
+      DB_USERNAME: root
+      DB_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      DB_TIMEZONE: Asia/Shanghai
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_DATABASE: 0
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_PORT: 5672
+      # 与 rabbitmq 服务保持同一套回退，避免出现「broker 用 A 名、backend 用 B 名」的错位
+      RABBITMQ_USERNAME: ${RABBITMQ_USERNAME:-${RABBITMQ_USER}}
+      RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:-${RABBITMQ_PASS}}
+      # 未设置时 application.yml 会落到「每次重启随机 per-instance key」，导致全员掉线；
+      # 必须在服务器 .env 里给一个稳定随机值。
+      FSD_ADMIN_TOKEN_HMAC_KEY: ${FSD_ADMIN_TOKEN_HMAC_KEY:-}
+      # 默认值刻意等于「今天的线上行为」（useSSL=true / requireSSL=false / verify=false），
+      # 漏配只是回到现状，不会静默改变 TLS 姿态。
+      DB_USE_SSL: ${DB_USE_SSL:-true}
+      DB_REQUIRE_SSL: ${DB_REQUIRE_SSL:-false}
+      DB_VERIFY_SERVER_CERT: ${DB_VERIFY_SERVER_CERT:-false}
+      # Redis 目前无 requirepass（只绑 127.0.0.1）；这里只做「接线就绪」，
+      # 默认空值在 Spring 侧等价于 none()，行为与现状一致。
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+      # 生产库所有加密落点（t_admin_user.totp_secret / t_webhook_subscription.secret_token）
+      # 实测均为明文且无密钥，显式关闭以免将来只配 KEY 就静默变成混合态。
+      FSD_FIELD_ENCRYPTION_ENABLED: ${FSD_FIELD_ENCRYPTION_ENABLED:-false}
+      FLYWAY_ENABLED: "true"
+      # M0/T0-b 演示倍速定档：行驶/充电/换电/扣电全部按 tick 计数（不是墙钟 dt），
+      # 所以 tick 是唯一的等比加速旋钮。三档同路线实测 1000→367s / 500→157s / 250→202s，
+      # 定 500 ms（2×）；250 ms 实测更快配置下并不更快、且调度线程跟不上（实际节拍中位 874 ms）。
+      # 想在演示现场临时改节奏：服务器 .env 里写 FSD_PARK_SIMULATION_TICK_INTERVAL_MS=1000 即可回到原速。
+      FSD_PARK_SIMULATION_TICK_INTERVAL_MS: ${FSD_PARK_SIMULATION_TICK_INTERVAL_MS:-500}
+      # 生产关闭 Swagger 外部访问（仅通过 Nginx 内网白名单放行）
+      SPRINGDOC_API_DOCS_ENABLED: "false"
+      SPRINGDOC_SWAGGER_UI_ENABLED: "false"
+      FSD_ADMIN_AUTH_ENABLED: "true"
+      # ⚠️ 下面两键后端**完全不读取**：全仓搜索无 `fsd.admin.user` / `fsd.admin.password`
+      # 配置绑定，AdminAuthServiceImpl 只认 t_admin_user.password_hash（BCrypt）。
+      # 它们仅作为「运维侧备忘」保留，改口令不会因为改了这里而生效。
+      # 正确改口令方式：POST /api/admin/auth/change-password（需 X-Admin-Token），
+      # 或直接 UPDATE t_admin_user.password_hash 为 BCrypt 值。
+      # 注意：2026-09-21 曾试探性把 admin 口令对齐到 FSD_ADMIN_PASSWORD，因用户一直用的是
+      # 种子口令 admin123 而被回滚（教训：改凭据前必须先确认目标值，别自己选边）。
+      FSD_ADMIN_USER: ${FSD_ADMIN_USER}
+      FSD_ADMIN_PASSWORD: ${FSD_ADMIN_PASSWORD}
+      FSD_AMAP_WEB_SERVICE_KEY: ${FSD_AMAP_WEB_SERVICE_KEY}
+      FSD_CORS_ALLOWED_ORIGINS: ${FSD_CORS_ALLOWED_ORIGINS}
+      # 移动端下单的匿名开关。两把钥匙必须**同时**拧掉才放行（`!require-api-key && unsafe-no-auth`），
+      # 只设一把时后端照旧返回 MOBILE_ORDER_KEY_REQUIRED —— 这里把两把都接线，是因为以前只有第一把。
+      # 默认值仍是"要密钥"：演示环境在服务器 .env 里显式写两行才关掉，后端启动日志会留一条 WARN。
+      MOBILE_ORDER_REQUIRE_KEY: ${MOBILE_ORDER_REQUIRE_KEY:-true}
+      FSD_MOBILE_ORDER_UNSAFE_NO_AUTH: ${FSD_MOBILE_ORDER_UNSAFE_NO_AUTH:-false}
+      # P1-1 SSE 超时适配 Cloudflare 90s
+      FSD_ADMIN_SSE_TIMEOUT_MS: "90000"
+      # P1-6 优雅停机
+      SERVER_SHUTDOWN: graceful
+      # 禁用 mail health indicator（生产环境不依赖 MailHog）
+      MANAGEMENT_HEALTH_MAIL_ENABLED: "false"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:8080/internal/actuator/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 90s
+    networks:
+      - fsd-network
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+          cpus: "2.0"
+        reservations:
+          memory: 1536M
+
+  # ==================== 前端 (Nginx + SPA，HTTP-only) ====================
+  # SSL 由宿主机 Nginx 统一终止，本容器仅监听 80 端口
+  # 宿主机 Nginx 按域名分发：www/app.aplicity.online → 127.0.0.1:8081
+
+  frontend:
+    build:
+      context: ./front
+      dockerfile: Dockerfile
+    container_name: fsd-frontend
+    ports:
+      - "127.0.0.1:8081:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+    networks:
+      - fsd-network
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: "0.5"
+        reservations:
+          memory: 128M
+
+networks:
+  fsd-network:
+    driver: bridge
+
+volumes:
+  mysql-data:
+    external: true
+    name: back_mysql-data
+  redis-data:
+    external: true
+    name: back_redis-data
+  rabbitmq-data:
+    external: true
+    name: back_rabbitmq-data

@@ -1,0 +1,61 @@
+spring:
+  datasource:
+    url: jdbc:h2:mem:dispatchflow;MODE=MySQL;DB_CLOSE_DELAY=-1;DB_CLOSE_ON_EXIT=FALSE
+    username: sa
+    password:
+    driver-class-name: org.h2.Driver
+  flyway:
+    enabled: false
+  mail:
+    host: localhost
+    port: 1025
+  task:
+    scheduling:
+      enabled: false
+  autoconfigure:
+    exclude:
+      - org.springframework.boot.autoconfigure.amqp.RabbitAutoConfiguration
+
+fsd:
+  security:
+    admin:
+      enabled: false
+  mobile-order:
+    require-api-key: false
+  fleet:
+    telemetry:
+      scheduler-enabled: false
+  park:
+    enabled: true
+    simulation:
+      enabled: false
+    stations:
+      - id: 101
+        code: A1
+        name: A1 Pickup
+        x: 220
+        y: 170
+        area: A
+      - id: 201
+        code: B1
+        name: B1 Dropoff
+        x: 220
+        y: 620
+        area: B
+    road-nodes:
+      - code: R1
+        x: 220
+        y: 170
+      - code: R2
+        x: 220
+        y: 620
+    road-segments:
+      - from: R1
+        to: R2
+  dispatch:
+    outbox:
+      retry-delay-ms: 30000
+      retry-enabled: false
+  report:
+    mail:
+      enabled: false
